@@ -1,7 +1,11 @@
 const http = require('http');
+const fs = require('fs');
+const path = require('path');
+const crypto = require('crypto');
 const { WebSocketServer } = require('ws');
 
 const PORT = process.env.PORT || 10000;
+const DB_FILE = path.join(__dirname, 'accounts_db.json');
 
 const server = http.createServer((req, res) => {
   res.writeHead(200, { 'Content-Type': 'text/plain; charset=utf-8' });
@@ -12,6 +16,60 @@ const wss = new WebSocketServer({ server });
 
 const rooms = new Map();
 const roomJukeboxes = new Map();
+const accountsByEmail = new Map();
+const offlineDirectMessages = new Map();
+
+function loadAccountsFromDisk() {
+  try {
+    if (!fs.existsSync(DB_FILE)) return;
+    const raw = fs.readFileSync(DB_FILE, 'utf8');
+    const parsed = JSON.parse(raw);
+    if (Array.isArray(parsed)) {
+      parsed.forEach(acc => {
+        if (acc && acc.email) {
+          accountsByEmail.set(String(acc.email).toLowerCase(), acc);
+        }
+      });
+    }
+  } catch (err) {
+    console.error('Error cargando accounts_db.json:', err.message);
+  }
+}
+
+function saveAccountsToDisk() {
+  try {
+    const list = Array.from(accountsByEmail.values());
+    fs.writeFileSync(DB_FILE, JSON.stringify(list, null, 2), 'utf8');
+  } catch (err) {
+    console.error('Error guardando accounts_db.json:', err.message);
+  }
+}
+
+function hashPassword(password) {
+  return crypto.createHash('sha256').update(String(password)).digest('hex');
+}
+
+function sanitizeProfile(incoming = {}, fallbackId = null) {
+  const p = (incoming && typeof incoming === 'object') ? incoming : {};
+  return {
+    id: p.id || fallbackId || ('acc_' + crypto.randomBytes(4).toString('hex')),
+    name: String(p.name || 'Jugador_01').slice(0, 18),
+    gender: p.gender === 'female' ? 'female' : 'male',
+    topId: String(p.topId || 'm_top_1'),
+    bottomId: String(p.bottomId || 'm_bottom_1'),
+    shoesId: String(p.shoesId || 'm_shoes_1'),
+    accId: String(p.accId || 'm_accessory_0'),
+    skinColor: String(p.skinColor || '#f5cba7'),
+    hairColor: String(p.hairColor || '#3b2314'),
+    credits: typeof p.credits === 'number' && Number.isFinite(p.credits) ? Math.max(0, Math.floor(p.credits)) : 2500,
+    pixels: typeof p.pixels === 'number' && Number.isFinite(p.pixels) ? Math.max(0, Math.floor(p.pixels)) : 1800,
+    friends: Array.isArray(p.friends) ? p.friends.slice(0, 100).map(String) : ['Camila_CR', 'Mateo_VIP'],
+    inventory: Array.isArray(p.inventory) ? p.inventory.slice(0, 300) : [],
+    ownRooms: Array.isArray(p.ownRooms) ? p.ownRooms.slice(0, 50) : []
+  };
+}
+
+loadAccountsFromDisk();
 
 function getRoomMap(roomId) {
   if (!rooms.has(roomId)) {
@@ -31,6 +89,17 @@ function broadcastToRoom(roomId, payload, excludeSocket = null) {
       } catch (_) {}
     }
   }
+}
+
+function deliverPendingDirectMessages(targetId, socket) {
+  const pending = offlineDirectMessages.get(targetId);
+  if (!pending || !pending.length || socket.readyState !== 1) return;
+  pending.forEach(packet => {
+    try {
+      socket.send(JSON.stringify(packet));
+    } catch (_) {}
+  });
+  offlineDirectMessages.delete(targetId);
 }
 
 function removeClientFromCurrentRoom(socket, meta) {
@@ -55,6 +124,7 @@ function removeClientFromCurrentRoom(socket, meta) {
 wss.on('connection', socket => {
   const meta = {
     id: 'ws_' + Math.random().toString(36).slice(2, 9),
+    accountEmail: null,
     room: 'hotel_main',
     player: null
   };
@@ -67,6 +137,150 @@ wss.on('connection', socket => {
       return;
     }
     if (!data || typeof data !== 'object' || !data.type) return;
+
+    if (data.type === 'account_auth') {
+      const mode = data.mode === 'login' ? 'login' : 'register';
+      const email = String(data.email || '').trim().toLowerCase();
+      const password = String(data.password || '');
+
+      if (!email || !email.includes('@') || password.length < 4) {
+        if (socket.readyState === 1) {
+          socket.send(JSON.stringify({
+            type: 'account_error',
+            message: 'Ingresa un correo válido y una contraseña de al menos 4 caracteres.'
+          }));
+        }
+        return;
+      }
+
+      const passHash = hashPassword(password);
+      const existing = accountsByEmail.get(email);
+
+      if (mode === 'register') {
+        if (existing) {
+          if (socket.readyState === 1) {
+            socket.send(JSON.stringify({
+              type: 'account_error',
+              message: 'Ese correo ya está registrado. Usa "Iniciar sesión".'
+            }));
+          }
+          return;
+        }
+        const accountId = 'acc_' + crypto.randomBytes(5).toString('hex');
+        const profile = sanitizeProfile(data.profile, accountId);
+        const record = {
+          accountId,
+          email,
+          passHash,
+          profile,
+          updatedAt: Date.now()
+        };
+        accountsByEmail.set(email, record);
+        saveAccountsToDisk();
+
+        const oldId = meta.id;
+        meta.id = accountId;
+        meta.accountEmail = email;
+        meta.player = {
+          ...(meta.player || {}),
+          ...profile,
+          id: accountId,
+          room: meta.room,
+          roomId: meta.room
+        };
+
+        if (meta.room && oldId !== accountId) {
+          broadcastToRoom(meta.room, {
+            type: 'player_left',
+            id: oldId,
+            room: meta.room
+          }, socket);
+        }
+
+        if (socket.readyState === 1) {
+          socket.send(JSON.stringify({
+            type: 'account_ok',
+            action: 'register',
+            email,
+            accountId,
+            profile
+          }));
+        }
+        deliverPendingDirectMessages(accountId, socket);
+        return;
+      }
+
+      if (mode === 'login') {
+        if (!existing || existing.passHash !== passHash) {
+          if (socket.readyState === 1) {
+            socket.send(JSON.stringify({
+              type: 'account_error',
+              message: 'Correo o contraseña incorrectos.'
+            }));
+          }
+          return;
+        }
+        const profile = sanitizeProfile(existing.profile, existing.accountId);
+        existing.profile = profile;
+        existing.updatedAt = Date.now();
+        saveAccountsToDisk();
+
+        const oldId = meta.id;
+        meta.id = existing.accountId;
+        meta.accountEmail = email;
+        meta.player = {
+          ...(meta.player || {}),
+          ...profile,
+          id: existing.accountId,
+          room: meta.room,
+          roomId: meta.room
+        };
+
+        if (meta.room && oldId !== existing.accountId) {
+          broadcastToRoom(meta.room, {
+            type: 'player_left',
+            id: oldId,
+            room: meta.room
+          }, socket);
+        }
+
+        if (socket.readyState === 1) {
+          socket.send(JSON.stringify({
+            type: 'account_ok',
+            action: 'login',
+            email,
+            accountId: existing.accountId,
+            profile
+          }));
+        }
+        deliverPendingDirectMessages(existing.accountId, socket);
+      }
+      return;
+    }
+
+    if (data.type === 'save_progress') {
+      const email = String(data.email || meta.accountEmail || '').trim().toLowerCase();
+      if (!email || !accountsByEmail.has(email)) return;
+      const record = accountsByEmail.get(email);
+      const mergedProfile = sanitizeProfile({
+        ...(record.profile || {}),
+        ...(data.profile || {}),
+        id: record.accountId
+      }, record.accountId);
+      record.profile = mergedProfile;
+      record.updatedAt = Date.now();
+      saveAccountsToDisk();
+
+      meta.id = record.accountId;
+      if (meta.player) {
+        meta.player = {
+          ...meta.player,
+          ...mergedProfile,
+          id: record.accountId
+        };
+      }
+      return;
+    }
 
     if (data.type === 'join_room') {
       const targetRoom = (data.room || data.roomId || 'hotel_main').toString();
@@ -122,6 +336,7 @@ wss.on('connection', socket => {
         room: targetRoom,
         player: meta.player
       }, socket);
+      deliverPendingDirectMessages(meta.id, socket);
       return;
     }
 
@@ -184,12 +399,29 @@ wss.on('connection', socket => {
         text,
         timestamp: Date.now()
       };
+
+      let deliveredToTarget = false;
       for (const roomMap of rooms.values()) {
         for (const [client, clientMeta] of roomMap.entries()) {
-          if ((clientMeta.id === toId || client === socket) && client.readyState === 1) {
-            try { client.send(JSON.stringify(packet)); } catch (_) {}
+          if (clientMeta.id === toId && client.readyState === 1) {
+            try {
+              client.send(JSON.stringify(packet));
+              deliveredToTarget = true;
+            } catch (_) {}
           }
         }
+      }
+
+      if (!deliveredToTarget) {
+        const list = offlineDirectMessages.get(toId) || [];
+        list.push(packet);
+        offlineDirectMessages.set(toId, list.slice(-50));
+      }
+
+      if (socket.readyState === 1) {
+        try {
+          socket.send(JSON.stringify({ ...packet, delivered: deliveredToTarget }));
+        } catch (_) {}
       }
       return;
     }
